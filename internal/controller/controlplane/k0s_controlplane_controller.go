@@ -49,6 +49,7 @@ import (
 	"sigs.k8s.io/cluster-api/util/annotations"
 	"sigs.k8s.io/cluster-api/util/certs"
 	"sigs.k8s.io/cluster-api/util/collections"
+	"sigs.k8s.io/cluster-api/util/conditions"
 	"sigs.k8s.io/cluster-api/util/failuredomains"
 	"sigs.k8s.io/cluster-api/util/kubeconfig"
 	"sigs.k8s.io/cluster-api/util/patch"
@@ -389,6 +390,17 @@ func (c *K0sController) reconcileMachines(ctx context.Context, cluster *clusterv
 	if deletedMachines.Len() > 0 {
 		var errs []error
 		for _, m := range deletedMachines.SortedByCreationTimestamp() {
+			if err := waitForMachinePreTerminateHookPhase(m); err != nil {
+				if errors.Is(err, ErrNotReady) {
+					deletingReason := ""
+					if deletingCondition := conditions.Get(m, clusterv1.MachineDeletingCondition); deletingCondition != nil {
+						deletingReason = deletingCondition.Reason
+					}
+					logger.Info("Waiting to clean up deleted machine", "machine", m.Name, "deletingReason", deletingReason)
+				}
+				return err
+			}
+
 			err := c.deleteK0sNodeResources(ctx, cluster, kcp, m)
 			if err != nil {
 				errs = append(errs, fmt.Errorf("error deleting k0s node resources: %w", err))
@@ -571,6 +583,27 @@ func (c *K0sController) reconcileMachines(ctx context.Context, cluster *clusterv
 
 	if len(desiredMachines) < int(kcp.Spec.Replicas) {
 		return ErrNewMachinesNotReady
+	}
+
+	return nil
+}
+
+func waitForMachinePreTerminateHookPhase(machine *clusterv1.Machine) error {
+	if !machine.Status.NodeRef.IsDefined() {
+		return nil
+	}
+
+	if _, exists := machine.Annotations[cpv1beta2.K0ControlPlanePreTerminateHookCleanupAnnotation]; !exists {
+		return nil
+	}
+
+	deletingCondition := conditions.Get(machine, clusterv1.MachineDeletingCondition)
+	if deletingCondition == nil {
+		return fmt.Errorf("waiting for machine %s deleting state before removing etcd: %w", machine.Name, ErrNotReady)
+	}
+
+	if deletingCondition.Reason != clusterv1.MachineDeletingWaitingForPreTerminateHookReason {
+		return fmt.Errorf("waiting for machine %s to reach pre-terminate hook phase before removing etcd: %w", machine.Name, ErrNotReady)
 	}
 
 	return nil

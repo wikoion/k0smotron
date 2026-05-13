@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1192,6 +1193,164 @@ func TestReconcileMachinesScaleDown(t *testing.T) {
 	}, 10*time.Second, 100*time.Millisecond)
 }
 
+func TestReconcileMachinesWaitsForPreTerminateHookPhaseBeforeNodeCleanup(t *testing.T) {
+	ns, err := testEnv.CreateNamespace(ctx, "test-reconcile-machines-waits-for-pre-terminate")
+	require.NoError(t, err)
+
+	cluster, kcp, gmt := createClusterWithControlPlane(ns.Name)
+	require.NoError(t, testEnv.Create(ctx, cluster))
+	require.NoError(t, testEnv.Create(ctx, gmt))
+	require.NoError(t, testEnv.Create(ctx, kcp))
+	defer func(do ...client.Object) {
+		require.NoError(t, testEnv.Cleanup(ctx, do...))
+	}(kcp, gmt, cluster, ns)
+
+	kcp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
+
+	kcpOwnerRef := *metav1.NewControllerRef(kcp, cpv1beta2.GroupVersion.WithKind("K0sControlPlane"))
+
+	frt := &fakeRoundTripper{}
+	fakeClient := &restfake.RESTClient{
+		Client: restfake.CreateHTTPClient(frt.run),
+	}
+
+	restClient, _ := rest.RESTClientFor(&rest.Config{
+		ContentConfig: rest.ContentConfig{
+			NegotiatedSerializer: scheme.Codecs,
+			GroupVersion:         &metav1.SchemeGroupVersion,
+		},
+	})
+	restClient.Client = fakeClient.Client
+
+	clientSet, err := kubernetes.NewForConfig(testEnv.Config)
+	require.NoError(t, err)
+
+	r := &K0sController{
+		Client:                    testEnv,
+		ClientSet:                 clientSet,
+		workloadClusterKubeClient: kubernetes.New(restClient),
+	}
+
+	activeMachine := newControlPlaneMachineForTest(cluster, kcp, gmt, fmt.Sprintf("%s-active", kcp.Name))
+	activeMachine.SetOwnerReferences([]metav1.OwnerReference{kcpOwnerRef})
+	require.NoError(t, testEnv.Create(ctx, activeMachine))
+
+	deletedMachine := newControlPlaneMachineForTest(cluster, kcp, gmt, fmt.Sprintf("%s-deleting", kcp.Name))
+	deletedMachine.SetOwnerReferences([]metav1.OwnerReference{kcpOwnerRef})
+	deletedMachine.Finalizers = []string{"test.k0smotron.io/machine-cleanup"}
+	require.NoError(t, testEnv.Create(ctx, deletedMachine))
+
+	deletedMachine.Status.NodeRef = clusterv1.MachineNodeReference{Name: deletedMachine.Name}
+	conditions.Set(deletedMachine, metav1.Condition{
+		Type:               clusterv1.MachineDeletingCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             clusterv1.MachineDeletingDrainingNodeReason,
+		LastTransitionTime: metav1.Now(),
+	})
+	require.NoError(t, testEnv.Status().Update(ctx, deletedMachine))
+	require.NoError(t, testEnv.Delete(ctx, deletedMachine))
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		m := &clusterv1.Machine{}
+		err := testEnv.Get(ctx, client.ObjectKeyFromObject(deletedMachine), m)
+		assert.NoError(c, err)
+		if err == nil {
+			assert.False(c, m.DeletionTimestamp.IsZero())
+		}
+	}, 5*time.Second, 100*time.Millisecond)
+
+	err = r.reconcileMachines(ctx, cluster, kcp)
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrNotReady)
+	require.Zero(t, frt.etcdMemberPatchCallCount())
+	require.Zero(t, frt.controlNodePatchCallCount())
+
+	currentMachine := &clusterv1.Machine{}
+	require.NoError(t, testEnv.Get(ctx, client.ObjectKeyFromObject(deletedMachine), currentMachine))
+	_, exists := currentMachine.Annotations[cpv1beta2.K0ControlPlanePreTerminateHookCleanupAnnotation]
+	require.True(t, exists)
+	currentMachine.Finalizers = nil
+	require.NoError(t, testEnv.Update(ctx, currentMachine))
+}
+
+func TestReconcileMachinesDeletesNodeResourcesAtPreTerminateHookPhase(t *testing.T) {
+	ns, err := testEnv.CreateNamespace(ctx, "test-reconcile-machines-deletes-at-pre-terminate")
+	require.NoError(t, err)
+
+	cluster, kcp, gmt := createClusterWithControlPlane(ns.Name)
+	require.NoError(t, testEnv.Create(ctx, cluster))
+	require.NoError(t, testEnv.Create(ctx, gmt))
+	require.NoError(t, testEnv.Create(ctx, kcp))
+	defer func(do ...client.Object) {
+		require.NoError(t, testEnv.Cleanup(ctx, do...))
+	}(kcp, gmt, cluster, ns)
+
+	kcp.Status.Initialization.ControlPlaneInitialized = ptr.To(true)
+
+	kcpOwnerRef := *metav1.NewControllerRef(kcp, cpv1beta2.GroupVersion.WithKind("K0sControlPlane"))
+
+	frt := &fakeRoundTripper{}
+	fakeClient := &restfake.RESTClient{
+		Client: restfake.CreateHTTPClient(frt.run),
+	}
+
+	restClient, _ := rest.RESTClientFor(&rest.Config{
+		ContentConfig: rest.ContentConfig{
+			NegotiatedSerializer: scheme.Codecs,
+			GroupVersion:         &metav1.SchemeGroupVersion,
+		},
+	})
+	restClient.Client = fakeClient.Client
+
+	clientSet, err := kubernetes.NewForConfig(testEnv.Config)
+	require.NoError(t, err)
+
+	r := &K0sController{
+		Client:                    testEnv,
+		ClientSet:                 clientSet,
+		workloadClusterKubeClient: kubernetes.New(restClient),
+	}
+
+	activeMachine := newControlPlaneMachineForTest(cluster, kcp, gmt, fmt.Sprintf("%s-active", kcp.Name))
+	activeMachine.SetOwnerReferences([]metav1.OwnerReference{kcpOwnerRef})
+	require.NoError(t, testEnv.Create(ctx, activeMachine))
+
+	deletedMachine := newControlPlaneMachineForTest(cluster, kcp, gmt, fmt.Sprintf("%s-deleting", kcp.Name))
+	deletedMachine.SetOwnerReferences([]metav1.OwnerReference{kcpOwnerRef})
+	deletedMachine.Finalizers = []string{"test.k0smotron.io/machine-cleanup"}
+	require.NoError(t, testEnv.Create(ctx, deletedMachine))
+
+	deletedMachine.Status.NodeRef = clusterv1.MachineNodeReference{Name: deletedMachine.Name}
+	conditions.Set(deletedMachine, metav1.Condition{
+		Type:               clusterv1.MachineDeletingCondition,
+		Status:             metav1.ConditionTrue,
+		Reason:             clusterv1.MachineDeletingWaitingForPreTerminateHookReason,
+		LastTransitionTime: metav1.Now(),
+	})
+	require.NoError(t, testEnv.Status().Update(ctx, deletedMachine))
+	require.NoError(t, testEnv.Delete(ctx, deletedMachine))
+
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		m := &clusterv1.Machine{}
+		err := testEnv.Get(ctx, client.ObjectKeyFromObject(deletedMachine), m)
+		assert.NoError(c, err)
+		if err == nil {
+			assert.False(c, m.DeletionTimestamp.IsZero())
+		}
+	}, 5*time.Second, 100*time.Millisecond)
+
+	require.NoError(t, r.reconcileMachines(ctx, cluster, kcp))
+	require.Equal(t, 1, frt.etcdMemberPatchCallCount())
+	require.Zero(t, frt.controlNodePatchCallCount())
+
+	currentMachine := &clusterv1.Machine{}
+	require.NoError(t, testEnv.Get(ctx, client.ObjectKeyFromObject(deletedMachine), currentMachine))
+	_, exists := currentMachine.Annotations[cpv1beta2.K0ControlPlanePreTerminateHookCleanupAnnotation]
+	require.False(t, exists)
+	currentMachine.Finalizers = nil
+	require.NoError(t, testEnv.Update(ctx, currentMachine))
+}
+
 func TestReconcileMachinesSyncOldMachines(t *testing.T) {
 	ns, err := testEnv.CreateNamespace(ctx, "test-reconcile-machines-sync-old-machines")
 	require.NoError(t, err)
@@ -1657,6 +1816,9 @@ func generateKubeconfigRequiringRotation(clusterName string) ([]byte, error) {
 
 type fakeRoundTripper struct {
 	plan *autopilot.Plan
+
+	etcdMemberPatchCalls  atomic.Int32
+	controlNodePatchCalls atomic.Int32
 }
 
 func (f *fakeRoundTripper) run(req *http.Request) (*http.Response, error) {
@@ -1692,10 +1854,12 @@ func (f *fakeRoundTripper) run(req *http.Request) (*http.Response, error) {
 		switch {
 		case strings.HasPrefix(req.URL.Path, "/apis/etcd.k0sproject.io/v1beta1/etcdmembers/"):
 			{
+				f.etcdMemberPatchCalls.Add(1)
 				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: nil}, nil
 			}
 		case strings.HasPrefix(req.URL.Path, "/apis/autopilot.k0sproject.io/v1beta2/controlnodes/"):
 			{
+				f.controlNodePatchCalls.Add(1)
 				return &http.Response{StatusCode: http.StatusOK, Header: header, Body: nil}, nil
 			}
 		case strings.HasPrefix(req.URL.Path, "/apis/infrastructure.cluster.x-k8s.io/v1beta2/namespaces/"):
@@ -1706,6 +1870,14 @@ func (f *fakeRoundTripper) run(req *http.Request) (*http.Response, error) {
 	}
 
 	return &http.Response{StatusCode: http.StatusNotFound, Header: header, Body: nil}, nil
+}
+
+func (f *fakeRoundTripper) etcdMemberPatchCallCount() int {
+	return int(f.etcdMemberPatchCalls.Load())
+}
+
+func (f *fakeRoundTripper) controlNodePatchCallCount() int {
+	return int(f.controlNodePatchCalls.Load())
 }
 
 func newCluster(namespacedName *types.NamespacedName) *clusterv1.Cluster {
@@ -1810,6 +1982,39 @@ func createClusterWithControlPlane(namespace string) (*clusterv1.Cluster, *cpv1b
 		},
 	}
 	return cluster, kcp, genericMachineTemplate
+}
+
+func newControlPlaneMachineForTest(cluster *clusterv1.Cluster, kcp *cpv1beta2.K0sControlPlane, gmt *unstructured.Unstructured, name string) *clusterv1.Machine {
+	return &clusterv1.Machine{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: kcp.Namespace,
+			Labels: map[string]string{
+				clusterv1.ClusterNameLabel:             cluster.Name,
+				clusterv1.MachineControlPlaneLabel:     "true",
+				clusterv1.MachineControlPlaneNameLabel: kcp.GetName(),
+			},
+			Annotations: map[string]string{
+				cpv1beta2.K0ControlPlanePreTerminateHookCleanupAnnotation: "",
+			},
+		},
+		Spec: clusterv1.MachineSpec{
+			ClusterName: cluster.Name,
+			Version:     kcp.Spec.Version,
+			InfrastructureRef: clusterv1.ContractVersionedObjectReference{
+				Kind:     "GenericInfrastructureMachineTemplate",
+				Name:     gmt.GetName(),
+				APIGroup: clusterv1.GroupVersionInfrastructure.Group,
+			},
+			Bootstrap: clusterv1.Bootstrap{
+				ConfigRef: clusterv1.ContractVersionedObjectReference{
+					Name:     name,
+					APIGroup: clusterv1.GroupVersionBootstrap.Group,
+					Kind:     "K0sControllerConfig",
+				},
+			},
+		},
+	}
 }
 
 // normalizeUnstructured normalizes an unstructured object by sorting the "sans" field
